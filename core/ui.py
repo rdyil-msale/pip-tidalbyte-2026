@@ -466,6 +466,51 @@ svg.pip .pip-hop {{ transform-box: view-box; transform-origin: 100px 190px; }}
 @keyframes float {{ 0%, 100% {{ transform: translate(-50%, 0); }} 50% {{ transform: translate(-50%, -3px); }} }}
 .pip-foot b {{ font-family: 'Fredoka', sans-serif; }}
 
+/* ---------- durable layout ----------
+   fx.js measures the page and sets: --pip-tb-w (width of whatever the host puts in the top-right, e.g. Streamlit
+   Cloud's Fork / GitHub buttons), --pip-main-l / --pip-main-w (the main column, so the footer never hides under
+   the sidebar) and the classes html.pip-stack (corner buttons don't fit next to the host's: drop them a row) and
+   html.pip-embedded (running inside Streamlit Cloud's frame: footer sits in the page so the host badge can't cover it).
+   Every value has a fallback, so the page still looks right if the script never runs. */
+.st-key-vol_corner {{ right: calc(1rem + var(--pip-tb-w, 0px)) !important; top: var(--pip-top, .55rem) !important; }}
+html.pip-stack {{ --pip-top: 3.15rem; }}
+html.pip-stack .st-key-vol_corner {{ right: 1rem !important; }}
+html.pip-stack [data-testid="stMainBlockContainer"], html.pip-stack .block-container {{ padding-top: 6.6rem !important; }}
+.pip-foot-wrap {{ left: calc(var(--pip-main-l, 0px) + var(--pip-main-w, 100vw) / 2);
+  bottom: calc(10px + env(safe-area-inset-bottom, 0px)); max-width: calc(var(--pip-main-w, 100vw) - 2rem); }}
+.stApp .pip-foot {{ white-space: normal; text-wrap: balance; }}
+html.pip-embedded .pip-foot-wrap {{ position: relative; left: auto; bottom: auto; width: fit-content; max-width: 100%;
+  margin: 2.2rem auto 0; animation: float-flow 6s ease-in-out infinite; }}
+html.pip-embedded .pip-foot-wrap .pebble-peek {{ display: none; }}
+@keyframes float-flow {{ 0%, 100% {{ transform: translateY(0); }} 50% {{ transform: translateY(-3px); }} }}
+@media (max-width: 760px) {{
+  .pip-foot-wrap {{ position: relative !important; left: auto !important; bottom: auto !important; width: fit-content;
+    max-width: 100%; margin: 2.2rem auto 0; animation: float-flow 6s ease-in-out infinite; }}
+  .pip-foot-wrap .pebble-peek {{ display: none; }}
+}}
+/* the footer's own element container must stay in the flow (it holds the in-page footer on small screens) */
+[data-testid="stElementContainer"]:has(.pip-foot-wrap) {{ width: 100% !important; }}
+/* long words / URLs never push the page sideways */
+.stApp [data-testid="stMarkdownContainer"] {{ overflow-wrap: anywhere; }}
+
+/* ---------- My week: edit / delete ---------- */
+.ev.done, .mg-row.done {{ opacity: .55; text-decoration: line-through; text-decoration-thickness: 1.5px; }}
+.dl.done {{ opacity: .6; }} .dl.done b {{ text-decoration: line-through; }}
+.dl-pill.done {{ background: color-mix(in srgb, #C3EDDB 75%, {S}); }}
+.st-key-wk_edit_bar {{ margin: .3rem 0 .4rem; }}
+.st-key-wk_manage {{ background: {S}; border: 2px solid {L}; border-radius: 20px; padding: 10px 12px; margin-bottom: .8rem; }}
+.st-key-wk_manage [data-testid="stHorizontalBlock"], .st-key-wk_manage [class*="st-key-mg_"] {{ border-bottom: 1.5px dashed {L};
+  padding: 3px 0; flex-wrap: nowrap !important; }}
+.st-key-wk_manage [class*="st-key-mg_"]:last-child {{ border-bottom: none; }}
+.st-key-wk_manage [class*="st-key-mg_"] > div:first-child {{ min-width: 0; flex: 1 1 auto; }}
+.mg-row {{ display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; border-left: 7px solid var(--ev);
+  background: color-mix(in srgb, var(--ev) 25%, transparent); border-radius: 12px; padding: 5px 10px; font-size: .9em; }}
+.mg-dayh {{ font-family: 'Fredoka', sans-serif; font-weight: 600; margin: .5rem 0 .1rem; }}
+.mg-t {{ font-weight: 500; overflow-wrap: anywhere; }}
+.mg-src {{ font-size: .78em; opacity: .7; margin-left: auto; }}
+.st-key-wk_manage button {{ min-height: 0 !important; padding: 4px 9px !important; }}
+.st-key-ed_danger {{ border-top: 1.5px dashed {L}; padding-top: .5rem; margin-top: .3rem; }}
+
 /* ---------- My week: calendars ---------- */
 .mini-cal, .week-cal {{ background: {S}; border: 2px solid {L}; border-radius: 24px; padding: 14px 16px 16px;
   box-shadow: 0 8px 22px {SH}; margin-bottom: 10px; }}
@@ -859,7 +904,9 @@ def deadlines_html(rows: list) -> str:
     out = []
     for r in rows:
         days = r["days"]
-        if days is None:
+        if r.get("done"):
+            pill, cls = "done!", "done"
+        elif days is None:
             pill, cls = "no date", ""
         elif days < 0:
             pill, cls = "past", "past"

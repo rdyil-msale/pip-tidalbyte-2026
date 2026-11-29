@@ -13,22 +13,38 @@ try:
 except ImportError:
     pass
 
-API_KEY = os.getenv("NVIDIA_API_KEY", "").strip()
-BASE_URL = os.getenv("NVIDIA_BASE_URL", "https://integrate.api.nvidia.com/v1")
 
-# Reasoning model: diagnosis + syllabus extraction (Super VL or Ultra)
+def _secret(name: str) -> str:
+    """Environment variable, else Streamlit secrets (Streamlit Community Cloud's "Secrets" box)."""
+    v = os.getenv(name)
+    if v:
+        return v
+    try:
+        import streamlit as st
+        return str(st.secrets.get(name, "") or "")
+    except Exception:  # no secrets file / not running under Streamlit
+        return ""
+
+
 def _env(name: str, default: str = "") -> str:
     """PIP_<name>, falling back to the old LEVER_<name> so older .env files keep working."""
-    return os.getenv(f"PIP_{name}") or os.getenv(f"LEVER_{name}") or default
+    return _secret(f"PIP_{name}") or _secret(f"LEVER_{name}") or default
 
 
+API_KEY = _secret("NVIDIA_API_KEY").strip()
+BASE_URL = _secret("NVIDIA_BASE_URL") or "https://integrate.api.nvidia.com/v1"
+
+# Reasoning model: diagnosis + syllabus extraction (Super VL or Ultra)
 REASONING_MODEL = _env("REASONING_MODEL", "nvidia/nemotron-3.5-super-vl-120b-a12b")
 # Fast model: tool calls / actions (Lightning)
 FAST_MODEL = _env("FAST_MODEL", "nvidia/nemotron-3.5-lightning-30b-a3b")
 # Content-safety model
 SAFETY_MODEL = _env("SAFETY_MODEL", "nvidia/llama-3.1-nemotron-safety-guard-8b-v3")
 # Speech-to-text model (optional; voice check-ins)
-ASR_MODEL = _env("ASR_MODEL", "")
+ASR_MODEL = _env("ASR_MODEL", "nvidia/nemotron-asr-streaming")
+# Hosted Nemotron ASR runs on Riva gRPC; the function-id comes from the model's API page on build.nvidia.com
+ASR_FUNCTION_ID = _env("ASR_FUNCTION_ID", "bb0837de-8c7b-481f-9ec8-ef5663e9c1fa")
+ASR_URI = _env("ASR_URI", "grpc.nvcf.nvidia.com:443")
 
 DATA_DIR = Path(__file__).resolve().parent.parent / "data"
 DATA_DIR.mkdir(exist_ok=True)

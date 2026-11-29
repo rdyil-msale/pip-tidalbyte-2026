@@ -1,9 +1,11 @@
 """My Week: friendly dates, 12/24-hour times, and the month + week calendar widgets.
 
-Events come from three places:
-  - syllabus deadlines (st.session_state.deadlines)
-  - Pip's scheduled check-ins (data/checkins.json)
-  - focus blocks Pip put on the calendar (data/block_*.ics)
+Events come from five places (each event carries `src` + `id` so it can be edited / deleted):
+  - syllabus deadlines (st.session_state.deadlines)            src="deadline"
+  - Pip's scheduled check-ins (data/checkins.json)             src="checkin"
+  - focus blocks Pip put on the calendar (data/block_*.ics)    src="block"
+  - the student's own tasks / events (data/events.json)        src="custom"
+  - a Google Calendar feed or .ics file (read-only)            src="google"
 """
 import calendar
 import zlib
@@ -82,33 +84,38 @@ def _ics_blocks():
                 fields.setdefault(k, v)
         start, end = to_dt(fields.get("DTSTART", "")), to_dt(fields.get("DTEND", ""))
         if start:
-            out.append({"start": start, "end": end, "title": fields.get("SUMMARY", "Focus block"),
+            out.append({"id": p.stem, "start": start, "end": end, "title": fields.get("SUMMARY", "Focus block"),
                         "note": fields.get("DESCRIPTION", "")})
     return out
 
 
-def events(deadlines: list) -> list[dict]:
-    """Every event as {day, time (datetime|None), title, kind, type, course, detail}."""
+def _at(d: date, hhmm: str | None):
+    if not hhmm:
+        return None
+    try:
+        return datetime.combine(d, datetime.strptime(hhmm[:5], "%H:%M").time())
+    except ValueError:
+        return None
+
+
+def events(deadlines: list, custom: list | None = None, imported: list | None = None) -> list[dict]:
+    """Every event as {src, id, day, time (datetime|None), title, kind, type, course, detail, done}."""
     ev = []
     for a in deadlines or []:
         d = to_date(a.get("due"))
         if not d:
             continue
-        t = None
-        if a.get("due_time"):
-            try:
-                t = datetime.combine(d, datetime.strptime(a["due_time"][:5], "%H:%M").time())
-            except ValueError:
-                t = None
         w = f" · {a['weight_pct']}% of grade" if a.get("weight_pct") not in (None, "") else ""
-        ev.append({"day": d, "time": t, "title": a.get("title") or "Due", "kind": "Deadline",
+        ev.append({"src": "deadline", "id": a.get("id", ""), "day": d, "time": _at(d, a.get("due_time")),
+                   "title": a.get("title") or "Due", "kind": "Deadline", "done": bool(a.get("done")),
                    "type": (a.get("type") or "other").title(), "course": a.get("course") or "Course",
                    "detail": f"{a.get('course', '')}{w}".strip(" ·")})
     for c in tools.list_checkins():
         dt = to_dt(c.get("when"))
         if dt:
             rel = match_deadline(c.get("task", ""), deadlines)  # colour it like the work it's about
-            ev.append({"day": dt.date(), "time": dt, "title": f"Pip checks in: {c.get('task', '')}",
+            ev.append({"src": "checkin", "id": c.get("id", ""), "day": dt.date(), "time": dt,
+                       "title": f"Pip checks in: {c.get('task', '')}", "done": False,
                        "kind": "Pip check-in", "task": c.get("task", ""), "msg": c.get("message", ""),
                        "type": (rel.get("type") or "other").title() if rel else "Pip check-in",
                        "course": (rel.get("course") or "Course") if rel else "Pip's plans",
@@ -116,8 +123,22 @@ def events(deadlines: list) -> list[dict]:
                        "detail": c.get("message", "")})
     for b in _ics_blocks():
         mins = int((b["end"] - b["start"]).total_seconds() // 60) if b["end"] else 25
-        ev.append({"day": b["start"].date(), "time": b["start"], "title": b["title"], "kind": "Focus block",
-                   "type": "Focus block", "course": "Pip's plans", "detail": f"{mins} min. {b['note']}".strip()})
+        ev.append({"src": "block", "id": b["id"], "day": b["start"].date(), "time": b["start"], "title": b["title"],
+                   "kind": "Focus block", "type": "Focus block", "course": "Pip's plans", "done": False,
+                   "minutes": mins, "note": b["note"], "detail": f"{mins} min. {b['note']}".strip()})
+    for c in custom or []:
+        d = to_date(c.get("date"))
+        if not d:
+            continue
+        mins = int(c.get("minutes") or 0)
+        bits = [f"{mins} min" if mins else "", c.get("course") or "", c.get("note") or ""]
+        ev.append({"src": "custom", "id": c.get("id", ""), "day": d, "time": _at(d, c.get("time")),
+                   "title": c.get("title") or "Untitled", "kind": c.get("type") or "Task", "done": bool(c.get("done")),
+                   "type": c.get("type") or "Task", "course": c.get("course") or "My stuff", "minutes": mins,
+                   "detail": " · ".join(b for b in bits if b)})
+    for g in imported or []:
+        ev.append({"src": "google", "done": False, "kind": "Google Calendar", "type": "Google Calendar",
+                   "course": g.get("calendar") or "Google Calendar", **{k: g[k] for k in ("id", "day", "time", "title", "detail", "minutes")}})
     ev.sort(key=lambda e: (e["day"], e["time"] or datetime.combine(e["day"], datetime.min.time())))
     return ev
 
@@ -207,7 +228,8 @@ def categories(ev: list, color_by: str) -> list[str]:
 # Fixed defaults so a category keeps its colour when new events show up.
 _TYPE_COLORS = {"Exam": "Pink", "Quiz": "Lavender", "Lab": "Mint", "Homework": "Peach", "Project": "Peach",
                 "Paper": "Lavender", "Other": "Cloud", "Focus block": "Sky", "Pip check-in": "Butter",
-                "Pip's plans": "Butter"}
+                "Pip's plans": "Butter", "Task": "Mint", "Event": "Lavender", "My stuff": "Mint",
+                "Google Calendar": "Cloud"}
 _COURSE_CYCLE = ["Sky", "Pink", "Mint", "Lavender", "Peach", "Cloud"]
 
 
@@ -228,7 +250,8 @@ def color_of(e: dict, color_by: str, chosen: dict) -> str:
 def _chip(e, color_by, chosen, clock24, show_time=True):
     when = fmt_time(e["time"], clock24) if (show_time and e["time"]) else ("Due" if e["kind"] == "Deadline" else "")
     tip = escape(f"{e['title']}\n{fmt_dt(e['time'], clock24) if e['time'] else fmt_date(e['day'], True)}\n{e['detail']}")
-    return (f'<div class="ev" style="--ev:{color_of(e, color_by, chosen)}" title="{tip}">'
+    done = " done" if e.get("done") else ""
+    return (f'<div class="ev{done}" style="--ev:{color_of(e, color_by, chosen)}" title="{tip}">'
             f'{f"<b>{escape(when)}</b> " if when else ""}{escape(e["title"])}</div>')
 
 

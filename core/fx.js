@@ -395,6 +395,47 @@
     if (T.running) { if (!titled) baseTitle = document.title; titled = true; document.title = `${fmt(rem)} · ${T.mode === "focus" ? "Focus" : "Break"} · Pip`; }
     else if (titled) { titled = false; document.title = baseTitle; }
   }
+  // =============== durable layout ===============
+  // Hosts add their own buttons to the top-right (Streamlit Cloud: Fork, GitHub, menu). Measure whatever is
+  // really there, by position rather than by name, and keep Pip's Sound + Timer buttons clear of it.
+  const ROOT = document.documentElement;
+  let embedded = false;
+  try { embedded = W.self !== W.top; } catch (e) { embedded = true; }
+  ROOT.classList.toggle("pip-embedded", embedded);
+  const setVar = (k, v) => { if (ROOT.style.getPropertyValue(k) !== v) ROOT.style.setProperty(k, v); };
+  function hostToolbarWidth() {
+    const head = document.querySelector("[data-testid='stHeader']");
+    if (!head) return 0;
+    let left = W.innerWidth;
+    head.querySelectorAll("button, a, [data-testid='stToolbarActions'], [data-testid='stMainMenu']").forEach((el) => {
+      if (el.closest("[data-testid='stExpandSidebarButton'], [data-testid='stSidebarCollapsedControl']")) return;
+      const r = el.getBoundingClientRect();
+      if (r.width < 4 || r.height < 4 || r.top > 90 || r.left < W.innerWidth * 0.35) return;
+      const cs = getComputedStyle(el);
+      if (cs.visibility === "hidden" || cs.display === "none" || +cs.opacity === 0) return;
+      left = Math.min(left, r.left);
+    });
+    return Math.max(0, Math.round(W.innerWidth - left));
+  }
+  function layout() {
+    const tb = hostToolbarWidth();
+    setVar("--pip-tb-w", tb ? (tb + 6) + "px" : "0px");
+    const main = document.querySelector("[data-testid='stMain'], section.main");
+    if (main) {
+      const r = main.getBoundingClientRect();
+      if (r.width > 0) { setVar("--pip-main-l", Math.round(r.left) + "px"); setVar("--pip-main-w", Math.round(r.width) + "px"); }
+    }
+    const v = document.querySelector(".st-key-vol_corner");
+    if (v && tBtn) {  // not enough room beside the host's buttons: drop Pip's onto their own row
+      const need = tb + v.offsetWidth + tBtn.offsetWidth + 16 + 30;
+      const room = W.innerWidth - 64;  // leave the expand-sidebar button alone
+      const stack = ROOT.classList.contains("pip-stack");
+      if (!stack && need > room) ROOT.classList.add("pip-stack");
+      else if (stack && need < room - 40) ROOT.classList.remove("pip-stack");  // hysteresis: no flicker
+    }
+  }
+  W.addEventListener("resize", () => { layout(); placeTimer(); }, { passive: true });
+
   function placeTimer() {  // sit just left of the Sound button, wherever it is
     const v = document.querySelector(".st-key-vol_corner");
     if (!v || !tBtn) return;
@@ -438,6 +479,7 @@
     if (!tBtn || !tBtn.isConnected) buildTimer();
     if (T.running && remaining() <= 0) finish(false);
     if (T.running || !tPanel.hidden) render();
+    layout();
     placeTimer();
   }, 250);
   buildTimer();

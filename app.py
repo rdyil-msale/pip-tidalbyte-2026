@@ -1,6 +1,8 @@
 """Pip: your tiny study buddy (pip-tidalbyte-2026). Run with:  streamlit run app.py"""
 import json
+import os
 import threading
+import uuid
 import time
 import zlib
 from datetime import date, datetime, timedelta
@@ -9,16 +11,28 @@ from pathlib import Path
 
 import streamlit as st
 
-from core import agent, config, feedback, mascot, syllabus, tools, week
+from core import agent, config, feedback, gcal, mascot, syllabus, tools, week
 from core.nemotron import Nemotron, NemotronError
 from core.science import DISCIPLINES, LEVERS, STRATEGIES
-from core.transcribe import transcribe
+from core.transcribe import ASRError, self_test as asr_self_test, transcribe_or_raise
 from core.ui import (AMBIENT_SOUNDS, HEART_SVG, footer_html, LEVER_COLORS, PLAN_COLORS, ambient_html, deadlines_html, jam_html,
                      move_html, plan_html, playbook_html, card, css, fx_html, lever_bar, table_html, thinking_html,
                      title_html, waves_html)
 
 st.set_page_config(page_title="Pip · your tiny study buddy", page_icon=str(Path(__file__).parent / "assets" / "pip.png"),
                    layout="wide")
+# Streamlit Cloud servers run on UTC: use the viewer's browser timezone so "in 30 min",
+# focus blocks and check-ins land at the right local time.
+_tz = getattr(st.context, "timezone", None)
+if _tz and hasattr(time, "tzset") and os.environ.get("TZ") != _tz:
+    try:
+        from zoneinfo import ZoneInfo
+        ZoneInfo(_tz)  # only accept real IANA names
+        os.environ["TZ"] = _tz
+        time.tzset()
+    except Exception:
+        pass
+
 ss = st.session_state
 for k, v in {"dark": False, "easy_read": False, "still": False, "sound": True, "volume": 60, "haptics": True,
              "ambient": "Off", "amb_volume": 40, "clock": "12-hour", "color_by": "Type", "week_off": 0,
@@ -106,6 +120,7 @@ with st.sidebar:
                     out = syllabus.extract(client, f.getvalue(), f.name)
                 for a in out.get("assignments", []):
                     a["course"] = out.get("course", f.name)
+                    a["id"] = uuid.uuid4().hex[:10]
                     found.append(a)
             except Exception as e:
                 st.error(f"{f.name}: {e}")
@@ -127,6 +142,9 @@ with st.sidebar:
                 with st.spinner(f"Pinging {label}..."):
                     ok, msg = client.ping(m)
                 (st.success if ok else st.error)(f"{label}: {'works' if ok else 'failed'} ({msg})\n\n`{m}`")
+            with st.spinner("Testing Speech (ASR) with a short spoken clip..."):
+                ok, msg = asr_self_test(client)
+            (st.success if ok else st.error)(f"Speech (ASR): {'works' if ok else 'failed'} ({msg})\n\n`{config.ASR_MODEL}`")
     st.markdown("### Focus sounds")
     st.pills("Play something calm while you work", AMBIENT_SOUNDS, key="ambient", required=True)
     st.markdown("---")
@@ -173,11 +191,16 @@ with tab_check:
             audio = audio_in("Say it out loud (or type below)")
             if audio is not None and ss.get("last_audio") != hash(audio.getvalue()):
                 ss.last_audio = hash(audio.getvalue())
-                heard = transcribe(client, audio.getvalue())
-                if heard:
-                    ss.checkin_text = heard
+                try:
+                    heard = transcribe_or_raise(client, audio.getvalue())
+                except ASRError as e:
+                    heard = None
+                    st.caption(f"Pip couldn't hear that one ({e}). Type it for now!")
                 else:
-                    st.caption("Voice needs PIP_ASR_MODEL set. Type it for now!")
+                    if heard:
+                        ss.checkin_text = heard
+                    else:
+                        st.caption("Pip didn't catch any words. Try again a little closer to the mic?")
         with st.form("checkin_form", border=False):
             st.text_area("What's going on? Be messy. Pip gets it.", key="checkin_text", height=110,
                          placeholder="ugh I have a lab report due Tuesday and I keep opening TikTok instead")
@@ -221,9 +244,14 @@ with tab_check:
                 st.markdown(plan_html(n, t, "On your calendar", res["title"], f"{when} · {res['minutes']} min", res["note"]),
                             unsafe_allow_html=True)
                 p = Path(res["ics_path"])
-                if p.exists():
-                    st.download_button("Add to my calendar (.ics)", p.read_bytes(), file_name=p.name,
-                                       mime="text/calendar", key=f"ics{i}", icon=":material/event:")
+                with st.container(horizontal=True, key=f"cal_btns{i}"):
+                    if p.exists():
+                        st.download_button("Add to my calendar (.ics)", p.read_bytes(), file_name=p.name,
+                                           mime="text/calendar", key=f"ics{i}", icon=":material/event:")
+                    start_dt = week.to_dt(res.get("start_iso"))
+                    if start_dt:
+                        st.link_button("Add to Google Calendar", gcal.add_link(res["title"], start_dt, res["minutes"], res["note"]),
+                                       icon=":material/calendar_add_on:")
             elif t == "checkin":
                 st.markdown(plan_html(n, t, "Pip will check in", res["message"], week.fmt_dt(res["when"], clock24)),
                             unsafe_allow_html=True)
@@ -287,11 +315,279 @@ with tab_check:
                 st.markdown(f"**{step}**: {detail}")
             st.json({"diagnosis": d, "tool_calls": r["trace"], "model_calls (model, seconds)": r.get("model_calls")})
 
+# ---------------- My week: editing, deleting and Google Calendar ----------------
+TYPES = ["Task", "Event", "Exam", "Quiz", "Homework", "Lab", "Project", "Paper", "Other"]
+SRC_LABEL = {"deadline": "From your syllabus", "checkin": "Pip's check-in", "block": "Pip's focus block",
+             "custom": "Your event", "google": "From Google Calendar"}
+
+
+@st.cache_data(ttl=600, show_spinner=False)
+def _gcal_feed(url: str) -> bytes:
+    return gcal.fetch(url)
+
+
+def imported_events(today: date) -> list:
+    """Google Calendar events (secret address or uploaded .ics), or [] if none / broken."""
+    lo, hi = today - timedelta(days=90), today + timedelta(days=270)
+    out = []
+    try:
+        if ss.get("gcal_url"):
+            out += gcal.parse(_gcal_feed(ss.gcal_url), lo, hi)
+        if ss.get("gcal_file"):
+            out += gcal.parse(ss.gcal_file, lo, hi)
+    except gcal.CalendarError as e:
+        ss.gcal_err = str(e)
+    return out
+
+
+def find_event(events_, src, eid):
+    return next((e for e in events_ if e["src"] == src and e["id"] == eid), None)
+
+
+def _deadline(eid):
+    return next((a for a in ss.deadlines if a.get("id") == eid), None)
+
+
+def save_event(src, eid, f) -> bool:
+    """f = {title, day, time (time|None), minutes, type, course, note, msg, weight, done}."""
+    t, d = f.get("time"), f["day"]
+    if src == "deadline":
+        a = _deadline(eid)
+        if not a:
+            return False
+        a.update(title=f["title"], due=d.isoformat(), due_time=t.strftime("%H:%M") if t else "",
+                 type=(f.get("type") or "other").lower(), course=f.get("course", ""), done=bool(f.get("done")),
+                 weight_pct=f.get("weight") if f.get("weight") else None)
+        return True
+    if src == "checkin":
+        when = datetime.combine(d, t or datetime.min.time().replace(hour=9))
+        return tools.update_checkin(eid, task=f["title"], when=when.isoformat(timespec="minutes"), message=f.get("msg", ""))
+    if src == "block":
+        start = datetime.combine(d, t or datetime.min.time().replace(hour=9))
+        return tools.update_block(eid, f["title"], start, int(f.get("minutes") or 25), f.get("note", ""))
+    if src == "custom":
+        return tools.update_event(eid, title=f["title"], date=d.isoformat(), time=t.strftime("%H:%M") if t else "",
+                                  minutes=int(f.get("minutes") or 0), type=f.get("type") or "Task",
+                                  course=f.get("course", ""), note=f.get("note", ""), done=bool(f.get("done")))
+    return False
+
+
+def delete_event(src, eid) -> bool:
+    if src == "deadline":
+        n = len(ss.deadlines)
+        ss.deadlines = [a for a in ss.deadlines if a.get("id") != eid]
+        return len(ss.deadlines) != n
+    return {"checkin": tools.delete_checkin, "block": tools.delete_block, "custom": tools.delete_event}.get(
+        src, lambda _: False)(eid)
+
+
+def duplicate_event(e) -> None:
+    if e["src"] == "deadline":
+        a = dict(_deadline(e["id"]) or {})
+        if a:
+            ss.deadlines.append({**a, "id": uuid.uuid4().hex[:10], "title": f"{a.get('title', 'Due')} (copy)"})
+    elif e["src"] == "checkin":
+        tools.schedule_checkin(e["task"], e["time"].isoformat(timespec="minutes"), e.get("msg", ""))
+    elif e["src"] == "block":
+        tools.create_calendar_block(e["title"], e["time"].isoformat(timespec="minutes"), e.get("minutes", 25), e.get("note", ""))
+    elif e["src"] == "custom":
+        c = next((x for x in tools.list_events() if x.get("id") == e["id"]), None)
+        if c:
+            tools.add_event(**{k: v for k, v in c.items() if k != "id"} | {"title": f"{c.get('title')} (copy)"})
+
+
+def _close_dialogs():
+    ss.edit_target, ss.add_open = None, False
+
+
+def _toast_and_close(msg, icon=":material/check_circle:"):
+    ss.wk_toast = (msg, icon)
+    _close_dialogs()
+    st.rerun()
+
+
+# the dialogs stay open (even across full reruns) until saved or closed with the X / Esc
+@st.dialog("Edit event", on_dismiss=_close_dialogs)
+def edit_dialog(src, eid):
+    events_ = week.events(ss.deadlines, tools.list_events(), [])
+    e = find_event(events_, src, eid)
+    if not e:
+        st.info("This one was already deleted or changed. Close this and try again.")
+        return
+    k = f"ed_{src}_{eid}"
+    st.caption(SRC_LABEL.get(src, ""))
+    title0 = e.get("task") if src == "checkin" else e["title"]
+    title = st.text_input("What it's about" if src == "checkin" else "Title", title0, key=f"{k}_t", max_chars=120)
+    c1, c2 = st.columns(2)
+    day = c1.date_input("Day", e["day"], key=f"{k}_d")
+    needs_time = src in ("checkin", "block")
+    has_time = True if needs_time else c2.toggle("At a set time", e["time"] is not None, key=f"{k}_ht")
+    tm = None
+    if has_time:
+        tm = (c2 if needs_time else st).time_input(
+            "Time", (e["time"] or datetime.now().replace(hour=9, minute=0)).time(), key=f"{k}_tm", step=300,
+            format="24h" if ss.clock == "24-hour" else "12h")
+    f = {"title": title.strip() or title0, "day": day, "time": tm}
+    if src == "deadline":
+        a = _deadline(eid) or {}
+        typ0 = (a.get("type") or "other").title()
+        f["type"] = st.selectbox("Kind", TYPES[2:], TYPES[2:].index(typ0) if typ0 in TYPES[2:] else len(TYPES[2:]) - 1, key=f"{k}_ty")
+        c3, c4 = st.columns([2, 1])
+        f["course"] = c3.text_input("Course", a.get("course") or "", key=f"{k}_c")
+        w0 = a.get("weight_pct")
+        f["weight"] = c4.number_input("% of grade", 0.0, 100.0, float(w0) if isinstance(w0, (int, float)) else 0.0, 1.0, key=f"{k}_w")
+        f["done"] = st.checkbox("I finished this!", bool(a.get("done")), key=f"{k}_dn")
+    elif src == "checkin":
+        f["msg"] = st.text_input("Pip's nudge", e.get("msg", ""), key=f"{k}_m", max_chars=90)
+    elif src == "block":
+        f["minutes"] = st.number_input("Minutes", 5, 240, int(e.get("minutes") or 25), 5, key=f"{k}_mn")
+        f["note"] = st.text_area("Plan for this block", e.get("note", ""), key=f"{k}_n", height=80)
+    elif src == "custom":
+        c = next((x for x in tools.list_events() if x.get("id") == eid), {})
+        typ0 = c.get("type") or "Task"
+        c3, c4 = st.columns(2)
+        f["type"] = c3.selectbox("Kind", TYPES, TYPES.index(typ0) if typ0 in TYPES else 0, key=f"{k}_ty")
+        f["minutes"] = c4.number_input("Minutes (optional)", 0, 600, int(c.get("minutes") or 0), 5, key=f"{k}_mn")
+        f["course"] = st.text_input("Course or label (optional)", c.get("course") or "", key=f"{k}_c")
+        f["note"] = st.text_area("Notes (optional)", c.get("note") or "", key=f"{k}_n", height=80)
+        f["done"] = st.checkbox("Done!", bool(c.get("done")), key=f"{k}_dn")
+
+    with st.container(horizontal=True, key="ed_actions"):
+        if st.button("Save", icon=":material/check:", key=f"{k}_save", type="primary"):
+            save_event(src, eid, f)
+            _toast_and_close("Saved!")
+        if st.button("Move to tomorrow", icon=":material/redo:", key=f"{k}_tmrw", help="Push it one day later"):
+            save_event(src, eid, f | {"day": day + timedelta(days=1)})
+            _toast_and_close("Moved to tomorrow. That's okay!", ":material/redo:")
+        if st.button("Duplicate", icon=":material/content_copy:", key=f"{k}_dup"):
+            save_event(src, eid, f)
+            duplicate_event(find_event(week.events(ss.deadlines, tools.list_events(), []), src, eid) or e)
+            _toast_and_close("Made a copy.", ":material/content_copy:")
+    start = datetime.combine(day, tm) if tm else day
+    st.link_button("Add to Google Calendar", gcal.add_link(("Due: " if src == "deadline" else "") + f["title"], start,
+                   int(f.get("minutes") or 0), e.get("detail", "")), icon=":material/calendar_add_on:")
+    with st.container(key="ed_danger"):
+        sure = st.checkbox("Delete this event", key=f"{k}_sure")
+        if st.button("Delete for good", icon=":material/delete:", key=f"{k}_del", disabled=not sure):
+            delete_event(src, eid)
+            _toast_and_close(f"Deleted \"{f['title']}\".", ":material/delete:")
+
+
+@st.dialog("Add a task or event", on_dismiss=_close_dialogs)
+def add_dialog(default_day):
+    title = st.text_input("Title", key="add_t", max_chars=120, placeholder="e.g. Read chapter 4")
+    c1, c2 = st.columns(2)
+    day = c1.date_input("Day", default_day, key="add_d")
+    typ = c2.selectbox("Kind", TYPES, key="add_ty")
+    has_time = st.toggle("At a set time", key="add_ht")
+    tm = st.time_input("Time", datetime.now().replace(hour=15, minute=0).time(), key="add_tm", step=300,
+                       format="24h" if ss.clock == "24-hour" else "12h") if has_time else None
+    c3, c4 = st.columns(2)
+    mins = c3.number_input("Minutes (optional)", 0, 600, 0, 5, key="add_mn")
+    course = c4.text_input("Course or label (optional)", key="add_c")
+    note = st.text_area("Notes (optional)", key="add_n", height=70)
+    if st.button("Add it", icon=":material/add:", type="primary", key="add_go", disabled=not title.strip()):
+        tools.add_event(title=title.strip(), date=day.isoformat(), time=tm.strftime("%H:%M") if tm else "",
+                        minutes=int(mins), type=typ, course=course.strip(), note=note.strip())
+        _toast_and_close(f"Added \"{title.strip()}\".", ":material/add_circle:")
+
+
+def manage_list(items, color_by, chosen, clock24):
+    """This week's events, each with done / edit / delete buttons."""
+    if not items:
+        st.caption("Nothing this week yet. Add a task or event above.")
+        return
+    last_day = None
+    for e in items:
+        if e["day"] != last_day:  # one heading per day keeps the list calm
+            last_day = e["day"]
+            st.markdown(f"<div class='mg-dayh'>{escape(week.fmt_date(e['day'], True))}</div>", unsafe_allow_html=True)
+        key = f"{e['src']}_{zlib.crc32(str(e['id']).encode())}"
+        when = week.fmt_time(e["time"], clock24) if e["time"] else ("Due" if e["kind"] == "Deadline" else "All day")
+        with st.container(horizontal=True, vertical_alignment="center", key=f"mg_{key}", gap="small"):
+            st.markdown(f"<div class='mg-row{' done' if e.get('done') else ''}' style='--ev:{week.color_of(e, color_by, chosen)}'>"
+                        f"<b>{escape(when)}</b> "
+                        f"<span class='mg-t'>{escape(e['title'])}</span><span class='mg-src'>{escape(SRC_LABEL[e['src']])}</span></div>",
+                        unsafe_allow_html=True, width="stretch")
+            if e["src"] == "google":
+                st.link_button("", "https://calendar.google.com/calendar/r/day/" + e["day"].strftime("%Y/%m/%d"),
+                               icon=":material/open_in_new:", help="Open in Google Calendar (edit it there)")
+                continue
+            if e["src"] in ("deadline", "custom"):
+                if st.button("", icon=":material/check_circle:" if e.get("done") else ":material/radio_button_unchecked:",
+                             key=f"mgd_{key}", help="Mark as not done" if e.get("done") else "Mark as done"):
+                    if e["src"] == "deadline":
+                        (_deadline(e["id"]) or {})["done"] = not e.get("done")
+                    else:
+                        tools.update_event(e["id"], done=not e.get("done"))
+                    st.rerun()
+            if st.button("", icon=":material/edit:", key=f"mge_{key}", help="Edit"):
+                ss.edit_target = (e["src"], e["id"])
+                st.rerun()
+            if ss.get("confirm_del") == key:
+                if st.button("Delete", icon=":material/delete:", key=f"mgy_{key}", type="primary"):
+                    delete_event(e["src"], e["id"])
+                    ss.confirm_del = None
+                    ss.wk_toast = (f"Deleted \"{e['title']}\".", ":material/delete:")
+                    st.rerun()
+                if st.button("Keep", key=f"mgn_{key}"):
+                    ss.confirm_del = None
+                    st.rerun()
+            elif st.button("", icon=":material/delete:", key=f"mgx_{key}", help="Delete"):
+                ss.confirm_del = key
+                st.rerun()
+
+
+def gcal_popover(all_events):
+    with st.popover("Google Calendar", icon=":material/calendar_month:"):
+        st.markdown('<div class="set-h">Send Pip\'s events to Google</div>', unsafe_allow_html=True)
+        mine = [e for e in all_events if e["src"] != "google"]
+        st.download_button(f"Download all {len(mine)} events (.ics)", gcal.export_ics(mine), file_name="pip-calendar.ics",
+                           mime="text/calendar", icon=":material/download:", disabled=not mine, key="gc_export")
+        st.caption("In Google Calendar: Settings → Import & export → Import, then pick this file. "
+                   "Or use \"Add to Google Calendar\" on any single event.")
+        st.markdown('<div class="set-h">Show my Google Calendar in Pip</div>', unsafe_allow_html=True)
+        if ss.get("gcal_url"):
+            st.success("Connected! Your Google events show up in My week (refreshes every 10 minutes).")
+            c1, c2 = st.columns(2)
+            if c1.button("Refresh now", icon=":material/refresh:", key="gc_refresh"):
+                _gcal_feed.clear()
+                st.rerun()
+            if c2.button("Disconnect", icon=":material/link_off:", key="gc_off"):
+                ss.gcal_url = ""
+                st.rerun()
+        else:
+            url = st.text_input("Secret address in iCal format", type="password", key="gc_url_in",
+                                placeholder="https://calendar.google.com/calendar/ical/...",
+                                help="Google Calendar → Settings → pick your calendar → Integrate calendar → "
+                                     "Secret address in iCal format. Pip only keeps it while this tab is open.")
+            if st.button("Connect", icon=":material/link:", key="gc_on", disabled=not url):
+                try:
+                    gcal.check_url(url)
+                    gcal.parse(_gcal_feed(gcal.check_url(url)), date.today(), date.today() + timedelta(days=1))
+                    ss.gcal_url, ss.gcal_err = gcal.check_url(url), ""
+                except gcal.CalendarError as e:
+                    ss.gcal_err = str(e)
+                st.rerun()
+        up = st.file_uploader("...or upload a calendar file (.ics)", type=["ics"], key="gc_file")
+        if up is not None:
+            ss.gcal_file = up.getvalue()
+        elif ss.get("gcal_file"):
+            ss.gcal_file = None
+        if ss.get("gcal_err"):
+            st.error(ss.pop("gcal_err"))
+
+
 # ---------------- My week ----------------
 with tab_week:
     clock24 = ss.clock == "24-hour"
     today = date.today()
-    events = week.events(ss.deadlines)
+    for a in ss.deadlines:  # older sessions: give every syllabus item an id so it can be edited
+        a.setdefault("id", uuid.uuid4().hex[:10])
+    events = week.events(ss.deadlines, tools.list_events(), imported_events(today))
+    if ss.get("wk_toast"):
+        msg, icon = ss.pop("wk_toast")
+        st.toast(msg, icon=icon)
 
     cats = week.categories(events, ss.color_by) if ss.color_by != "Off" else []
     # chosen colours live in ss.ev_colors so they survive switching Type <-> Course
@@ -350,8 +646,30 @@ with tab_week:
     if cats:
         st.markdown(week.legend_html(cats, chosen), unsafe_allow_html=True)
     if not events:
-        st.caption("Your calendar is empty for now. Upload a syllabus in the sidebar, or check in with Pip "
-                   "and Pip will add focus blocks and check-ins here.")
+        st.caption("Your calendar is empty for now. Upload a syllabus in the sidebar, check in with Pip, "
+                   "or add your own tasks and events below.")
+
+    # ---- add / edit / delete, plus Google Calendar ----
+    with st.container(horizontal=True, key="wk_edit_bar", vertical_alignment="center"):
+        week_end = start + timedelta(days=6)
+        if st.button("Add a task or event", icon=":material/add:", key="wk_add"):
+            ss.add_open = True
+            st.rerun()
+        in_week = [e for e in events if start <= e["day"] <= week_end]
+        ss.setdefault("wk_edit", False)
+        if st.button("Done editing" if ss.wk_edit else f"Edit this week ({len(in_week)})",
+                     icon=":material/check:" if ss.wk_edit else ":material/edit_calendar:", key="wk_edit_btn"):
+            ss.wk_edit = not ss.wk_edit
+            ss.confirm_del = None
+            st.rerun()
+        gcal_popover(events)
+    if ss.wk_edit:
+        with st.container(key="wk_manage"):
+            manage_list(in_week, ss.color_by, chosen, clock24)
+    if ss.get("add_open"):
+        add_dialog(today if start <= today <= week_end else start)
+    elif ss.get("edit_target"):
+        edit_dialog(*ss.edit_target)
 
     st.markdown("### Coming up")
     if not ss.deadlines:
@@ -367,7 +685,7 @@ with tab_week:
                          "due": (week.fmt_date(d_) + (f" at {week.fmt_time(a['due_time'], clock24)}" if a.get("due_time") else ""))
                          if d_ else "No date",
                          "color": week.color_of({"type": typ, "course": a.get("course") or "Course"}, ss.color_by, chosen),
-                         "_t": a.get("due_time") or "99:99"})
+                         "_t": a.get("due_time") or "99:99", "done": bool(a.get("done"))})
         # soonest first (same day: earlier time first); undated items go last
         rows.sort(key=lambda x: (x["days"] is None, x["days"] if x["days"] is not None else 0, x["_t"]))
         past = [x for x in rows if x["days"] is not None and x["days"] < 0]

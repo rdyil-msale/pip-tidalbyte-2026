@@ -25,35 +25,60 @@ def make_first_step(task: str, step: str, minutes: int = 10) -> dict:
     return {"type": "first_step", "task": task, "step": step, "minutes": minutes}
 
 
-def create_calendar_block(title: str, start: str | None = None, minutes: int = 25, note: str = "") -> dict:
-    dt = _parse_time(start)
+def _write_ics(path, title: str, dt: datetime, minutes: int, note: str = "", uid: str | None = None) -> None:
     end = dt + timedelta(minutes=int(minutes or 25))
     fmt = "%Y%m%dT%H%M%S"
+    clean = lambda t: (t or "").replace("\r", " ").replace("\n", " ")  # one line per field
     ics = "\r\n".join([
         "BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//Pip//pip-tidalbyte-2026//EN",
-        "BEGIN:VEVENT", f"UID:{uuid.uuid4()}@pip-tidalbyte-2026",
+        "BEGIN:VEVENT", f"UID:{uid or uuid.uuid4()}@pip-tidalbyte-2026",
         f"DTSTAMP:{datetime.now().strftime(fmt)}",
         f"DTSTART:{dt.strftime(fmt)}", f"DTEND:{end.strftime(fmt)}",
-        f"SUMMARY:{title}", f"DESCRIPTION:{note.replace(chr(10), ' ')}",
+        f"SUMMARY:{clean(title)}", f"DESCRIPTION:{clean(note)}",
         "BEGIN:VALARM", "TRIGGER:-PT5M", "ACTION:DISPLAY", "DESCRIPTION:Pip says: it's time!", "END:VALARM",
         "END:VEVENT", "END:VCALENDAR", "",
     ])
-    path = config.DATA_DIR / f"block_{dt.strftime('%Y%m%d_%H%M')}.ics"
     path.write_text(ics)
+
+
+def create_calendar_block(title: str, start: str | None = None, minutes: int = 25, note: str = "") -> dict:
+    dt = _parse_time(start)
+    path = config.DATA_DIR / f"block_{dt.strftime('%Y%m%d_%H%M')}_{uuid.uuid4().hex[:6]}.ics"
+    _write_ics(path, title, dt, minutes, note)
     return {"type": "calendar", "title": title, "start": dt.strftime("%a %b %d, %I:%M %p"),
             "start_iso": dt.isoformat(timespec="minutes"),
-            "minutes": int(minutes or 25), "note": note, "ics_path": str(path)}
+            "minutes": int(minutes or 25), "note": note, "ics_path": str(path), "id": path.stem}
+
+
+def _block_path(block_id: str):
+    """block_*.ics path for an id, refusing anything that isn't a plain file name in DATA_DIR."""
+    if not block_id or not block_id.startswith("block_") or "/" in block_id or "\\" in block_id or ".." in block_id:
+        return None
+    return config.DATA_DIR / f"{block_id}.ics"
+
+
+def update_block(block_id: str, title: str, start: datetime, minutes: int, note: str = "") -> bool:
+    p = _block_path(block_id)
+    if not p or not p.exists():
+        return False
+    _write_ics(p, title, start, minutes, note)
+    return True
+
+
+def delete_block(block_id: str) -> bool:
+    p = _block_path(block_id)
+    if p and p.exists():
+        p.unlink()
+        return True
+    return False
 
 
 def schedule_checkin(task: str, when: str | None = None, message: str = "") -> dict:
     dt = _parse_time(when)
-    try:
-        items = json.loads(CHECKINS.read_text())
-    except (FileNotFoundError, json.JSONDecodeError):
-        items = []
-    item = {"task": task, "when": dt.isoformat(timespec="minutes"), "message": message}
+    items = list_checkins()
+    item = {"id": uuid.uuid4().hex[:10], "task": task, "when": dt.isoformat(timespec="minutes"), "message": message}
     items.append(item)
-    CHECKINS.write_text(json.dumps(items, indent=2))
+    _save(CHECKINS, items)
     return {"type": "checkin", **item, "pretty": dt.strftime("%a %I:%M %p")}
 
 
@@ -61,11 +86,77 @@ def link_to_goal(task: str, goal: str, connection: str) -> dict:
     return {"type": "goal_link", "task": task, "goal": goal, "connection": connection}
 
 
-def list_checkins() -> list:
+def _load(path) -> list:
     try:
-        return json.loads(CHECKINS.read_text())
+        items = json.loads(path.read_text())
+        return items if isinstance(items, list) else []
     except (FileNotFoundError, json.JSONDecodeError):
         return []
+
+
+def _save(path, items: list) -> None:
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(items, indent=2))
+    tmp.replace(path)  # atomic: a crash mid-write never leaves half a file
+
+
+def list_checkins() -> list:
+    items = _load(CHECKINS)
+    if any("id" not in c for c in items):  # older files: give every check-in a stable id
+        for c in items:
+            c.setdefault("id", uuid.uuid4().hex[:10])
+        _save(CHECKINS, items)
+    return items
+
+
+def update_checkin(cid: str, **fields) -> bool:
+    items = list_checkins()
+    for c in items:
+        if c.get("id") == cid:
+            c.update({k: v for k, v in fields.items() if v is not None})
+            _save(CHECKINS, items)
+            return True
+    return False
+
+
+def delete_checkin(cid: str) -> bool:
+    items = list_checkins()
+    keep = [c for c in items if c.get("id") != cid]
+    _save(CHECKINS, keep)
+    return len(keep) != len(items)
+
+
+# ---------------- the student's own tasks and events (added / edited in My week) ----------------
+EVENTS = config.DATA_DIR / "events.json"
+
+
+def list_events() -> list:
+    return _load(EVENTS)
+
+
+def add_event(**fields) -> dict:
+    item = {"id": uuid.uuid4().hex[:10], "title": "New event", "date": "", "time": "", "minutes": 0,
+            "type": "Task", "course": "", "note": "", "done": False}
+    item.update(fields)
+    _save(EVENTS, list_events() + [item])
+    return item
+
+
+def update_event(eid: str, **fields) -> bool:
+    items = list_events()
+    for e in items:
+        if e.get("id") == eid:
+            e.update(fields)
+            _save(EVENTS, items)
+            return True
+    return False
+
+
+def delete_event(eid: str) -> bool:
+    items = list_events()
+    keep = [e for e in items if e.get("id") != eid]
+    _save(EVENTS, keep)
+    return len(keep) != len(items)
 
 
 REGISTRY = {
