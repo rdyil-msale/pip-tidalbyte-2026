@@ -121,8 +121,15 @@ def thinking_html(seconds: int) -> str:
              '<circle cx="12" cy="13.5" r="8.5" fill="none" stroke="currentColor" stroke-width="2"/>'
              '<path d="M9.5 2.5h5M12 2.5v2.5M18.5 6.5l1.5-1.5" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>'
              '<path class="hand" d="M12 13.5V8.5" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/></svg>')
-    return (f'<div class="bubble thinking"><span class="pipping">Pipping<span class="dots"><b>.</b><b>.</b><b>.</b></span></span> '
-            f'<span class="muted">(thinking...)</span><span class="stopwatch">{watch}<span>{seconds}s</span></span></div>')
+    return bubble_html(f'<span class="pipping">Pipping<span class="dots"><b>.</b><b>.</b><b>.</b></span></span> '
+                       f'<span class="muted">(thinking...)</span><span class="stopwatch">{watch}<span>{seconds}s</span></span>',
+                       "thinking")
+
+
+def bubble_html(inner: str, cls: str = "") -> str:
+    """Pip's speech bubble. `inner` must already be escaped / safe HTML."""
+    return (f'<div class="bubble {cls}"><span class="bb-shape" aria-hidden="true"><i class="bb-tail"></i></span>'
+            f'<div class="bb-text">{inner}</div></div>')
 
 
 def title_html(name: str) -> str:
@@ -140,10 +147,9 @@ def css(easy_read: bool = False, still: bool = False, dark: bool = False) -> str
     word = ".16em" if easy_read else ".06em"
     line = 1.85 if easy_read else 1.6
     motion_off = "*, .wave, .pip { animation: none !important; transition: none !important; }" if still else ""
+    # fill only: the outline is traced around box + tail together (see .bb-shape), so there's no seam
     tail = quote(f"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 40 34'>"
-                 f"<path d='M40 2 C30 9 17 21 2 32 C19 32 32 29 40 25 Z' fill='{S}'/>"
-                 f"<path d='M40 2 C30 9 17 21 2 32 C19 32 32 29 40 25' fill='none' stroke='{A}' stroke-width='2.2' "
-                 f"stroke-linecap='round' stroke-linejoin='round'/></svg>")
+                 f"<path d='M40 2 C30 9 17 21 5 29.5 Q1 32.6 5.5 32.8 C20 32 32 29 40 25 Z' fill='{S}'/></svg>")
     return f"""
 <style>
 @import url('https://fonts.googleapis.com/css2?family=Fredoka:wght@500;600&family=Lexend:wght@400;500;600&display=swap');
@@ -161,7 +167,11 @@ h1, h2, h3, h4 {{ font-family: 'Fredoka', 'Lexend', sans-serif !important; color
 [data-testid="stAppDeployButton"], [data-testid="stDecoration"],
 [data-testid="stStatusWidget"], #MainMenu {{ display: none !important; }}
 [data-testid="stHeader"] {{ background: transparent !important; height: 2.75rem; pointer-events: none; }}
-[data-testid="stHeader"] button, [data-testid="stToolbar"] {{ pointer-events: auto; }}
+/* only real controls in the header take clicks: the header / toolbar boxes themselves can stretch over
+   Pip's Sound button (Streamlit Cloud widens the toolbar for its Fork / GitHub / Share buttons) */
+[data-testid="stHeader"], [data-testid="stHeader"] [data-testid="stToolbar"],
+[data-testid="stHeader"] [data-testid="stToolbarActions"] {{ pointer-events: none !important; }}
+[data-testid="stHeader"] :is(button, a, input, select, [role="button"], [role="menuitem"]) {{ pointer-events: auto !important; }}
 [data-testid="stToolbar"] {{ background: transparent !important; }}
 [data-testid="stExpandSidebarButton"] {{ background: {BU} !important; border: 2px solid {A} !important; border-radius: 999px !important;
   box-shadow: 0 4px 12px {SH} !important; width: 2.4rem; height: 2.4rem; margin: .4rem 0 0 .2rem;
@@ -220,11 +230,21 @@ h1, h2, h3, h4 {{ font-family: 'Fredoka', 'Lexend', sans-serif !important; color
 .card h4 {{ margin: 0 0 8px 0; font-size: 1.2rem; }}
 .card.strong {{ border-color: {A}; }}
 .card ul {{ padding-left: 1.2rem; }} .card li {{ margin-bottom: .5rem; }}
-.bubble {{ background: {S}; border: 2px solid {A}; border-radius: 30px; padding: 16px 22px;
-  font-weight: 500; font-size: 1.08em; color: {T}; position: relative; margin-top: 22px;
-  box-shadow: 0 8px 22px {SH}; }}
-.bubble::before {{ content: ""; position: absolute; left: -38px; top: 30px; width: 40px; height: 34px;
-  background: url("data:image/svg+xml,{tail}") no-repeat center / contain; }}
+/* Pip's speech bubble = ONE shape: the box and the tail share a fill inside .bb-shape, and the outline
+   is drawn around their combined silhouette with stacked drop-shadows, so the tail can never come apart. */
+.bubble {{ padding: 16px 22px; font-weight: 500; font-size: 1.08em; color: {T}; position: relative;
+  margin: 22px 0 0 34px; isolation: isolate; }}
+.bb-shape {{ position: absolute; inset: 0; z-index: -1; pointer-events: none; border-radius: 30px; background: {S};
+  filter: drop-shadow(2px 0 0 {A}) drop-shadow(-2px 0 0 {A}) drop-shadow(0 2px 0 {A}) drop-shadow(0 -2px 0 {A})
+          drop-shadow(0 8px 12px {SH}); }}
+.bb-tail {{ position: absolute; left: -36px; top: 26px; width: 40px; height: 34px;
+  background: url("data:image/svg+xml,{tail}") no-repeat center / 100% 100%; }}
+.bb-text {{ position: relative; }}
+/* Streamlit stacks the columns on phones (Pip on top): point the tail up at Pip instead */
+@media (max-width: 640px) {{
+  .bubble {{ margin: 34px 0 0 0; }}
+  .bb-tail {{ left: 44px; top: -34px; transform: rotate(90deg) scaleY(-1); }}
+}}
 .badge {{ display: inline-block; background: {BG}; color: {T}; border: 1.5px solid {L};
   border-radius: 999px; padding: 2px 12px; font-weight: 500; font-size: .82em; margin: 2px 6px 4px 0; }}
 .badge.solid {{ background: {BTN}; border-color: {A}; color: {BT}; }}
@@ -338,7 +358,7 @@ svg.pip .pip-hop {{ transform-box: view-box; transform-origin: 100px 190px; }}
   box-shadow: 0 0 0 1px {L}; }}
 
 /* ---------- Pip is thinking ---------- */
-.bubble.thinking {{ display: flex; align-items: center; gap: .5em; flex-wrap: wrap; }}
+.bubble.thinking .bb-text {{ display: flex; align-items: center; gap: .5em; flex-wrap: wrap; }}
 .bubble.thinking .muted {{ font-size: .78em; opacity: .6; font-weight: 400; }}
 .pipping {{ font-family: 'Fredoka', sans-serif; font-weight: 600; font-size: 1.1em; }}
 .dots b {{ display: inline-block; animation: dot 1.2s infinite; font-weight: 600; }}
@@ -475,6 +495,12 @@ svg.pip .pip-hop {{ transform-box: view-box; transform-origin: 100px 190px; }}
 .st-key-vol_corner {{ right: calc(1rem + var(--pip-tb-w, 0px)) !important; top: var(--pip-top, .55rem) !important; }}
 html.pip-stack {{ --pip-top: 3.15rem; }}
 html.pip-stack .st-key-vol_corner {{ right: 1rem !important; }}
+/* soft see-through bubble behind the host's buttons (GitHub, Share, Star...) so they stay readable over
+   content while scrolling. fx.js sizes it to the buttons it finds; it sits just under the header. */
+.pip-host-bubble {{ position: fixed; z-index: 999989; pointer-events: none; border-radius: 999px;
+  background: color-mix(in srgb, {S} 78%, transparent); -webkit-backdrop-filter: blur(10px); backdrop-filter: blur(10px);
+  border: 2px solid color-mix(in srgb, {L} 80%, transparent); box-shadow: 0 4px 14px {SH}; transition: opacity .2s ease; }}
+.pip-host-bubble[hidden] {{ display: none !important; }}
 html.pip-stack [data-testid="stMainBlockContainer"], html.pip-stack .block-container {{ padding-top: 6.6rem !important; }}
 .pip-foot-wrap {{ left: calc(var(--pip-main-l, 0px) + var(--pip-main-w, 100vw) / 2);
   bottom: calc(10px + env(safe-area-inset-bottom, 0px)); max-width: calc(var(--pip-main-w, 100vw) - 2rem); }}
@@ -688,7 +714,8 @@ html.pip-embedded .pip-foot-wrap .pebble-peek {{ display: none; }}
 .say {{ display: flex; align-items: center; gap: 30px; margin: 4px 0 22px; }}
 .say svg.pip {{ flex: none; margin: 0 !important; }}
 .say .bubble {{ margin-top: 0; flex: 1; }}
-.say .bubble::before {{ top: 50%; margin-top: -17px; }}
+.say .bb-tail {{ top: 50%; margin-top: -17px; }}
+@media (max-width: 640px) {{ .say .bubble {{ margin: 0 0 0 34px; }} .say .bb-tail {{ left: -36px; top: 50%; transform: none; }} }}
 
 /* check-in buttons: each option has its own colour */
 .st-key-followup {{ border-top: 8px solid {BU} !important; }}

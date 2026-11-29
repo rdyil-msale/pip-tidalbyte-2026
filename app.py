@@ -15,7 +15,7 @@ from core import agent, config, feedback, gcal, mascot, syllabus, tools, week
 from core.nemotron import Nemotron, NemotronError
 from core.science import DISCIPLINES, LEVERS, STRATEGIES
 from core.transcribe import ASRError, self_test as asr_self_test, transcribe_or_raise
-from core.ui import (AMBIENT_SOUNDS, HEART_SVG, footer_html, LEVER_COLORS, PLAN_COLORS, ambient_html, deadlines_html, jam_html,
+from core.ui import (AMBIENT_SOUNDS, bubble_html, HEART_SVG, footer_html, LEVER_COLORS, PLAN_COLORS, ambient_html, deadlines_html, jam_html,
                      move_html, plan_html, playbook_html, card, css, fx_html, lever_bar, table_html, thinking_html,
                      title_html, waves_html)
 
@@ -67,7 +67,7 @@ def pip(mood, says, size=170):
         st.markdown(f'<div class="pip-wrap">{mascot.svg(mood, size)}</div>', unsafe_allow_html=True)
     with c2:
         BUBBLE["box"] = st.empty()
-        BUBBLE["box"].markdown(f'<div class="bubble">{escape(says)}</div>', unsafe_allow_html=True)
+        BUBBLE["box"].markdown(bubble_html(escape(says)), unsafe_allow_html=True)
 
 
 def run_agent(text) -> bool:
@@ -229,7 +229,7 @@ with tab_check:
         st.markdown(move_html(s, r["strategy_reason"]), unsafe_allow_html=True)
 
         st.markdown("### Here's what I set up for you")
-        st.markdown(f'<div class="say">{mascot.svg("cheer", 64)}<div class="bubble">{escape(r["reply"])}</div></div>',
+        st.markdown(f'<div class="say">{mascot.svg("cheer", 64)}{bubble_html(escape(r["reply"]))}</div>',
                     unsafe_allow_html=True)
         clock24 = ss.clock == "24-hour"
         n = 0

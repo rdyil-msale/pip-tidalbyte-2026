@@ -403,23 +403,45 @@
   try { embedded = W.self !== W.top; } catch (e) { embedded = true; }
   ROOT.classList.toggle("pip-embedded", embedded);
   const setVar = (k, v) => { if (ROOT.style.getPropertyValue(k) !== v) ROOT.style.setProperty(k, v); };
-  function hostToolbarWidth() {
+  // returns {left, top, right, bottom} around the host's own buttons, or null if there are none
+  function hostToolbarBox() {
     const head = document.querySelector("[data-testid='stHeader']");
-    if (!head) return 0;
-    let left = W.innerWidth;
+    if (!head) return null;
+    let box = null;
     head.querySelectorAll("button, a, [data-testid='stToolbarActions'], [data-testid='stMainMenu']").forEach((el) => {
       if (el.closest("[data-testid='stExpandSidebarButton'], [data-testid='stSidebarCollapsedControl']")) return;
       const r = el.getBoundingClientRect();
       if (r.width < 4 || r.height < 4 || r.top > 90 || r.left < W.innerWidth * 0.35) return;
       const cs = getComputedStyle(el);
       if (cs.visibility === "hidden" || cs.display === "none" || +cs.opacity === 0) return;
-      left = Math.min(left, r.left);
+      box = box ? { left: Math.min(box.left, r.left), top: Math.min(box.top, r.top), right: Math.max(box.right, r.right),
+        bottom: Math.max(box.bottom, r.bottom) } : { left: r.left, top: r.top, right: r.right, bottom: r.bottom };
     });
-    return Math.max(0, Math.round(W.innerWidth - left));
+    return box;
+  }
+  let bubble = null, forcedStack = false;
+  function hostBubble(box) {
+    if (!bubble || !bubble.isConnected) { bubble = mk("div", "pip-host-bubble"); bubble.setAttribute("aria-hidden", "true"); document.body.append(bubble); }
+    bubble.hidden = !box;
+    if (!box) return;
+    const padX = 8, padY = 5;
+    Object.assign(bubble.style, { left: Math.round(box.left - padX) + "px", top: Math.round(box.top - padY) + "px",
+      width: Math.round(box.right - box.left + 2 * padX) + "px", height: Math.round(box.bottom - box.top + 2 * padY) + "px" });
+  }
+  // is the middle of Pip's Sound button really clickable, or is something sitting on top of it?
+  function soundCovered(v) {
+    if (document.querySelector("[role='dialog'], [data-testid='stDialog'], [data-baseweb='popover']")) return false;
+    if (document.querySelector("[data-testid='stSidebar'][aria-expanded='true']") && W.innerWidth < 760) return false;
+    const r = v.getBoundingClientRect();
+    if (!r.width || r.bottom < 0) return false;
+    const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+    return !!hit && !v.contains(hit) && !hit.closest(".pt-btn, .pt-panel, .pip-say, .pip-sparkle, .pip-heart, .pip-snow, [data-testid='stPopoverBody'], [data-baseweb='popover'], [role='dialog']");
   }
   function layout() {
-    const tb = hostToolbarWidth();
-    setVar("--pip-tb-w", tb ? (tb + 6) + "px" : "0px");
+    const box = hostToolbarBox();
+    const tb = box ? Math.max(0, Math.round(W.innerWidth - box.left)) : 0;
+    setVar("--pip-tb-w", tb ? (tb + 14) + "px" : "0px");
+    hostBubble(box);
     const main = document.querySelector("[data-testid='stMain'], section.main");
     if (main) {
       const r = main.getBoundingClientRect();
@@ -427,14 +449,14 @@
     }
     const v = document.querySelector(".st-key-vol_corner");
     if (v && tBtn) {  // not enough room beside the host's buttons: drop Pip's onto their own row
-      const need = tb + v.offsetWidth + tBtn.offsetWidth + 16 + 30;
+      const need = tb + v.offsetWidth + tBtn.offsetWidth + 24 + 30;
       const room = W.innerWidth - 64;  // leave the expand-sidebar button alone
       const stack = ROOT.classList.contains("pip-stack");
-      if (!stack && need > room) ROOT.classList.add("pip-stack");
-      else if (stack && need < room - 40) ROOT.classList.remove("pip-stack");  // hysteresis: no flicker
+      if (!stack && (need > room || soundCovered(v))) { ROOT.classList.add("pip-stack"); forcedStack = need <= room; }
+      else if (stack && !forcedStack && need < room - 40) ROOT.classList.remove("pip-stack");  // hysteresis: no flicker
     }
   }
-  W.addEventListener("resize", () => { layout(); placeTimer(); }, { passive: true });
+  W.addEventListener("resize", () => { forcedStack = false; ROOT.classList.remove("pip-stack"); layout(); placeTimer(); }, { passive: true });
 
   function placeTimer() {  // sit just left of the Sound button, wherever it is
     const v = document.querySelector(".st-key-vol_corner");
